@@ -18,6 +18,8 @@ A record is what encoding.py's image blocks give: {"url": data-URL | http(s) URL
 Over it the reply is {"ok": false, "code": "too_many_rows", "error"} and encoding stops at that image.
 With --adaptive-tokens (VISION_ADAPTIVE_TOKENS=1), each image's token cap is lowered to fit max_rows
 instead of rejecting when the checkpoint's default vision_max_n_token exceeds its per-image share.
+With --disk-cache-gib (VISION_DISK_CACHE_GIB), an encoded image is stored in --disk-cache-dir and served
+from there when the same image comes again: see disk_cache.py.
 """
 
 import argparse
@@ -57,6 +59,8 @@ p.add_argument("--max-video-bytes", type=int, default=128 << 20)
 p.add_argument("--video-timeout-s", type=float, default=60)
 p.add_argument("--idle-unload-s", type=float, default=0)   # 0: keep the weights resident
 p.add_argument("--cache-mib", type=int, default=int(os.environ.get("VISION_EMBED_CACHE_MIB") or "0"))  # 0: disable CPU LRU
+p.add_argument("--disk-cache-gib", type=int, default=int(os.environ.get("VISION_DISK_CACHE_GIB") or "0"))  # 0: no disk cache
+p.add_argument("--disk-cache-dir", default="/vision-cache")
 p.add_argument(
     "--adaptive-tokens",
     action="store_true",
@@ -156,6 +160,40 @@ def _cache_put(key, entry):
 
 def log(*x):
     print(time.strftime("%H:%M:%S"), *x, flush=True)
+
+
+def _encoder_identity():
+    """A digest of everything that decides the rows an image encodes to: this file, the reference code
+    and its config, the checkpoint's vision weights (their shards' names, sizes and times), the torch
+    build and the attention path. A disk cache is only read by the identity that wrote it."""
+    m = hashlib.sha256()
+    index = os.path.join(a.model, "model.safetensors.index.json")
+    for path in (os.path.abspath(__file__), ip.__file__, _vision.__file__, _cfg_path, index):
+        with open(path, "rb") as f:
+            m.update(hashlib.sha256(f.read()).digest())
+    with open(index) as f:
+        weight_map = json.load(f)["weight_map"]
+    for shard in sorted({v for k, v in weight_map.items() if k.startswith(("vision.", "aligner.", "image_"))}):
+        st = os.stat(os.path.join(a.model, shard))
+        m.update(f"{shard}:{st.st_size}:{st.st_mtime_ns};".encode())
+    m.update(f"{getattr(torch, '__version__', '')}:{os.environ.get('VISION_SDPA_REF', '0')}".encode())
+    return m.hexdigest()[:16]
+
+
+_disk = None  # disk_cache.DiskCache when --disk-cache-gib > 0 (calls are made under `_lock`)
+if a.disk_cache_gib > 0:
+    try:
+        from disk_cache import DiskCache
+
+        _disk = DiskCache(a.disk_cache_dir, a.disk_cache_gib << 30, _encoder_identity(), log)
+        log(f"disk cache: {_disk.dir}, {len(_disk.files)} images, "
+            f"{_disk.bytes / 2**30:.2f} of {a.disk_cache_gib} GiB")
+    except Exception as e:  # noqa: BLE001  (an optional cache: the encoder runs without it)
+        log(f"disk cache: disabled, {e!r}")
+
+
+def _disk_name(digest, cap):
+    return digest.hex() if cap is None else f"{digest.hex()}.cap{cap}"
 
 
 def _drop_page_cache(path):
@@ -457,18 +495,26 @@ def handle(req):
                 h = hashlib.sha256(raw).digest()
                 cache_key = (h, adaptive_cap) if adaptive_cap is not None else h
                 cached = _cache.get(cache_key) if _cache_max_bytes > 0 else None
+                source = "cached"
+                if cached is None and _disk is not None:
+                    stored = _disk.get(_disk_name(h, adaptive_cap))
+                    if stored is not None:
+                        cached = (stored[0], _image_hash_u64(h, stored[1]), stored[1], stored[2])
+                        source = "disk"
+                        _cache_put(cache_key, cached)
                 if cached is not None:
                     rows, hash_u64, g, blob = cached
                     total += rows
                     if total > limit:
                         raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
                                           % (limit, k, len(recs), total))
-                    _cache.move_to_end(cache_key)
+                    if cache_key in _cache:
+                        _cache.move_to_end(cache_key)
                     ms = 1e3 * (time.time() - t0)
                     blobs.append(blob)
                     out.append({"rows": rows, "hash": hash_u64, "grid": g, "ms": round(ms, 1),
                                 "bytes": len(raw)})
-                    log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows{cap_tag}) in {ms:.0f} ms (cached)")
+                    log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows{cap_tag}) in {ms:.0f} ms ({source})")
                     continue
                 did_cuda = True
                 patches, types, grid = measure(raw, max_n_token=adaptive_cap) if adaptive_cap is not None else measure(raw)
@@ -485,6 +531,8 @@ def handle(req):
                 del patches, types, span
                 hash_u64 = _image_hash_u64(h, g)
                 _cache_put(cache_key, (rows, hash_u64, g, blob))
+                if _disk is not None:
+                    _disk.put(_disk_name(h, adaptive_cap), rows, g, blob)
                 blobs.append(blob)
                 out.append({"rows": rows, "hash": hash_u64, "grid": g, "ms": round(ms, 1),
                             "bytes": len(raw)})

@@ -129,6 +129,8 @@ vision_preflight() {
   [[ "$VISION_ADAPTIVE_TOKENS" =~ ^[01]$ ]] || die "VISION_ADAPTIVE_TOKENS must be 0 or 1"
   [[ "$VISION_EMBED_CACHE_MIB" =~ ^(0|[1-9][0-9]{0,3})$ ]] && (( VISION_EMBED_CACHE_MIB <= 4096 )) || \
     die "VISION_EMBED_CACHE_MIB must be an integer from 0 to 4096, not $VISION_EMBED_CACHE_MIB"
+  [[ "$VISION_DISK_CACHE_GIB" =~ ^(0|[1-9][0-9]{0,3})$ ]] && (( VISION_DISK_CACHE_GIB <= 4096 )) || \
+    die "VISION_DISK_CACHE_GIB must be an integer from 0 to 4096, not $VISION_DISK_CACHE_GIB"
   [[ "$VISION_IDLE_UNLOAD_S" =~ ^(0|[1-9][0-9]{0,5})$ ]] || \
     die "VISION_IDLE_UNLOAD_S must be an integer from 0 to 999999, not $VISION_IDLE_UNLOAD_S"
   [[ "$VISION_CONTAINER" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "invalid VISION_CONTAINER"
@@ -207,7 +209,7 @@ start_vision() {
   fi
   if [[ "${VISION_ON_WORKER:-0}" == 1 ]]; then
     if (( DRY )); then
-      log "[dry-run] vision sidecar $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, preload=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 )), warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S, adaptive_tokens=$VISION_ADAPTIVE_TOKENS)"
+      log "[dry-run] vision sidecar $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, preload=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 )), warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, disk_cache_gib=$VISION_DISK_CACHE_GIB, idle_unload_s=$VISION_IDLE_UNLOAD_S, adaptive_tokens=$VISION_ADAPTIVE_TOKENS)"
     else
       # Stage files on the worker BEFORE stopping any live sidecar so transfer failures keep it up.
       worker 1 'test -n "$HOME" && rm -rf "$HOME/.cache/dsv41-tensorfold/vision.staging" && mkdir -p "$HOME/.cache/dsv41-tensorfold/vision.staging"' \
@@ -216,19 +218,25 @@ start_vision() {
         || die "could not copy vision files to $(worker_host 1)"
       worker 1 'test -n "$HOME" && rm -rf "$HOME/.cache/dsv41-tensorfold/vision" && mv "$HOME/.cache/dsv41-tensorfold/vision.staging" "$HOME/.cache/dsv41-tensorfold/vision"' \
         || die "could not activate staged vision files on $(worker_host 1)"
+      if (( VISION_DISK_CACHE_GIB > 0 )); then
+        worker 1 'test -n "$HOME" && mkdir -p "$HOME/.cache/dsv41-tensorfold/vision-cache"' \
+          || die "could not create the vision disk cache directory on $(worker_host 1)"
+      fi
       [[ "$MODE" == vision ]] || docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
       worker 1 "docker rm -f $(printf '%q' "$VISION_CONTAINER") >/dev/null 2>&1; true"
-      log "Vision sidecar: $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, preload=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 )), warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S, adaptive_tokens=$VISION_ADAPTIVE_TOKENS)"
+      log "Vision sidecar: $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, preload=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 )), warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, disk_cache_gib=$VISION_DISK_CACHE_GIB, idle_unload_s=$VISION_IDLE_UNLOAD_S, adaptive_tokens=$VISION_ADAPTIVE_TOKENS)"
       local wcmd
       wcmd='test -n "$HOME" && '
       wcmd+="docker run -d --name $(printf '%q' "$VISION_CONTAINER") --init --gpus all --network host --memory=6g"
       local a
       for a in "${vision_args[@]}"; do wcmd+=" $(printf '%q' "$a")"; done
       wcmd+=" -v $(printf '%q' "$WORKER_MODEL_DIR"):/model:ro -v \"\$HOME/.cache/dsv41-tensorfold/vision:/vision:ro\""
+      (( VISION_DISK_CACHE_GIB == 0 )) || wcmd+=" -v \"\$HOME/.cache/dsv41-tensorfold/vision-cache:/vision-cache\""
       wcmd+=" --entrypoint python3 $(printf '%q' "$IMAGE") /vision/vision_encoder.py"
       wcmd+=" --model /model --host $(printf '%q' "$VISION_BIND") --port $(printf '%q' "$VISION_PORT")"
       wcmd+=" --max-images $(printf '%q' "$VISION_MAX_IMAGES") --max-rows $(printf '%q' "$VISION_MAX_ROWS")"
       wcmd+=" --idle-unload-s $(printf '%q' "$VISION_IDLE_UNLOAD_S") --cache-mib $(printf '%q' "$VISION_EMBED_CACHE_MIB")"
+      wcmd+=" --disk-cache-gib $(printf '%q' "$VISION_DISK_CACHE_GIB")"
       [[ "$VISION_ADAPTIVE_TOKENS" != 1 ]] || wcmd+=" --adaptive-tokens"
       wcmd+=" >/dev/null"
       worker 1 "$wcmd" || die "could not start vision sidecar on $(worker_host 1)"
@@ -236,19 +244,25 @@ start_vision() {
     fi
   else
     if (( DRY )); then
-      log "[dry-run] vision sidecar $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, preload=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 )), warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S, adaptive_tokens=$VISION_ADAPTIVE_TOKENS)"
+      log "[dry-run] vision sidecar $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, preload=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 )), warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, disk_cache_gib=$VISION_DISK_CACHE_GIB, idle_unload_s=$VISION_IDLE_UNLOAD_S, adaptive_tokens=$VISION_ADAPTIVE_TOKENS)"
     else
       docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
       [[ "$MODE" == vision ]] || worker 1 "docker rm -f $(printf '%q' "$VISION_CONTAINER") >/dev/null 2>&1; true" 2>/dev/null || true
-      log "Vision sidecar: $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, preload=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 )), warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S, adaptive_tokens=$VISION_ADAPTIVE_TOKENS)"
+      log "Vision sidecar: $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, preload=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 )), warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, disk_cache_gib=$VISION_DISK_CACHE_GIB, idle_unload_s=$VISION_IDLE_UNLOAD_S, adaptive_tokens=$VISION_ADAPTIVE_TOKENS)"
       local vcmd=(--model /model --host "$VISION_BIND" --port "$VISION_PORT"
                   --max-images "$VISION_MAX_IMAGES" --max-rows "$VISION_MAX_ROWS"
-                  --idle-unload-s "$VISION_IDLE_UNLOAD_S" --cache-mib "$VISION_EMBED_CACHE_MIB")
+                  --idle-unload-s "$VISION_IDLE_UNLOAD_S" --cache-mib "$VISION_EMBED_CACHE_MIB"
+                  --disk-cache-gib "$VISION_DISK_CACHE_GIB")
+      local vcache=()
+      if (( VISION_DISK_CACHE_GIB > 0 )); then
+        mkdir -p "$CACHE_ROOT/vision-cache"
+        vcache=(-v "$CACHE_ROOT/vision-cache:/vision-cache")
+      fi
       [[ "$VISION_ADAPTIVE_TOKENS" != 1 ]] || vcmd+=(--adaptive-tokens)
       docker run -d --name "$VISION_CONTAINER" --init --gpus all --network host --memory=6g \
         "${vision_args[@]}" \
         -v "$MODEL_DIR:/model:ro" \
-        -v "$PWD/tools/vision:/vision:ro" \
+        -v "$PWD/tools/vision:/vision:ro" "${vcache[@]}" \
         --entrypoint python3 \
         "$IMAGE" /vision/vision_encoder.py "${vcmd[@]}" >/dev/null
       wait_vision 0

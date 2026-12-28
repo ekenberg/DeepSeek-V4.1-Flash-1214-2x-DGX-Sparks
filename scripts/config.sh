@@ -263,6 +263,9 @@ ARENA="${ARENA:-${TF_DSV41_ARENA:-pack}}"
 EX_STACKS="${EX_STACKS:-${TF_DSV41_EX_STACKS:-1}}"
 STREAM_LAZY="${STREAM_LAZY:-${TF_DSV41_STREAM_LAZY:-1}}"
 VISION_EMBED_CACHE_MIB="${VISION_EMBED_CACHE_MIB:-0}"
+# GiB of encoded images kept on disk by the vision sidecar, on the node that runs it (0: off).
+# Least recently used first out, no time limit; survives idle unload and restarts (tools/vision/disk_cache.py).
+VISION_DISK_CACHE_GIB="${VISION_DISK_CACHE_GIB:-0}"
 VISION_ADAPTIVE_TOKENS="${VISION_ADAPTIVE_TOKENS:-0}"
 _VISION_IDLE_UNLOAD_EXPLICIT=0
 [[ -n "${VISION_IDLE_UNLOAD_S:-}" ]] && _VISION_IDLE_UNLOAD_EXPLICIT=1

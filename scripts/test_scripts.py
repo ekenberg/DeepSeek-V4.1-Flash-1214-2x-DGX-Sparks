@@ -417,6 +417,8 @@ detect_links() {
             ({"VISION": "1", "VISION_ADAPTIVE_TOKENS": "2"}, "VISION_ADAPTIVE_TOKENS must be 0 or 1"),
             ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "4097"}, "VISION_EMBED_CACHE_MIB must be"),
             ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "1;rm"}, "VISION_EMBED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_DISK_CACHE_GIB": "4097"}, "VISION_DISK_CACHE_GIB must be"),
+            ({"VISION": "1", "VISION_DISK_CACHE_GIB": "1;rm"}, "VISION_DISK_CACHE_GIB must be"),
             ({"VISION": "1", "VISION_ON_WORKER": "maybe"}, "VISION_ON_WORKER must be 0, 1, or auto"),
             ({"VISION": "1", "VISION_ON_WORKER": "auto", "VISION_AUTO_MARGIN_GIB": "-1"}, "VISION_AUTO_MARGIN_GIB must be"),
             ({"VISION": "1", "VISION_ON_WORKER": "auto", "VISION_ADDR": "10.0.0.2:18950"}, "cannot be combined with VISION_ADDR"),
@@ -517,12 +519,13 @@ detect_links() {
     def test_vision_dry_run_names_the_worker_placement(self):
         code, out = self.run_script(["start.sh", "vision"], {
             "DRY_RUN": "1", "VISION": "1", "VISION_ON_WORKER": "1",
-            "VISION_ADDR": "10.0.0.2:18950", "VISION_EMBED_CACHE_MIB": "256",
+            "VISION_ADDR": "10.0.0.2:18950", "VISION_EMBED_CACHE_MIB": "256", "VISION_DISK_CACHE_GIB": "16",
             "VISION_ADAPTIVE_TOKENS": "1",
         })
         self.assertEqual(code, 0, out)
         self.assertIn("[dry-run] vision sidecar dsv41-vision on w1 (10.0.0.2:18950", out)
         self.assertIn("cache_mib=256", out)
+        self.assertIn("disk_cache_gib=16", out)
         self.assertIn("adaptive_tokens=1", out)
 
     def test_vision_on_worker_auto_balances_head_and_worker_memory(self):
@@ -1505,6 +1508,29 @@ class VisionStartupFailure(StartRestart):
         self.assertNotEqual(code, 0, out)
         self.assertIn("vision sidecar failed health check", out)
         self.assertIn("loading vision weights...", out)
+
+    def test_vision_disk_cache_is_mounted_only_when_enabled(self):
+        port = self.closed_port   # the sidecar's health check fails at once: only the docker command is read here
+        self.containers("head", NAME)
+        env_file = self.sim / "hosts" / "head" / "env"
+        for on_worker, addr, host, cache_dir in [
+            ("0", f"127.0.0.1:{port}", "head", self.home / ".cache/dsv41-tensorfold/vision-cache"),
+            ("1", f"192.0.2.11:{port}", "w1", self.sim / "home/w1/.cache/dsv41-tensorfold/vision-cache"),
+        ]:
+            env_file.write_text(f"TF_DSV41_VISION_ADDR={addr}\n")
+            for gib in ["0", "16"]:
+                (self.sim / "docker.log").write_text("")
+                self.run_script(["start.sh", "vision"], {
+                    "VISION": "1", "VISION_ON_WORKER": on_worker, "VISION_PORT": port,
+                    "VISION_WAIT": "1", "VISION_DISK_CACHE_GIB": gib,
+                })
+                runs = [l for l in (self.sim / "docker.log").read_text().splitlines() if " docker run -d " in l]
+                self.assertEqual(len(runs), 1, runs)
+                self.assertTrue(runs[0].startswith(host + " "), runs[0])
+                self.assertIn(f"--disk-cache-gib {gib}", runs[0])
+                self.assertEqual(":/vision-cache" in runs[0], gib == "16", runs[0])
+                self.assertEqual(cache_dir.is_dir(), gib == "16", cache_dir)
+            self.assertIn(f"{cache_dir}:/vision-cache", runs[0])
 
 
 class ToolGrammarAndSampling(StartRestart):
